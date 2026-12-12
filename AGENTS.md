@@ -48,7 +48,8 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   `relay.h` to real captures (walk failures must stay 0 after any relay change); `test_dist` pairs
   0x81 dETA with recipient↔vehicle distance (native distance LOD, see protocol/sync.md); `test_freeze`
   replays `freeze.h` over a capture (must fire on the 214246_776_freeze file for peer …8477 only, on
-  nothing else); `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring. Build each from a vcvars64 shell: `cl /std:c++17 /O2 /EHsc /Fe:build	est_x.exe toolsectest	est_x.cpp`.
+  nothing else); `test_tiles` replays the `tiles.h` ledger and prints each peer's 5x5 ring. Build each from a vcvars64 shell: `cl /std:c++17 /O2 /EHsc /Fe:build	est_x.exe tools
+ectest	est_x.cpp`.
 - Captures from before the 2026-11 game update (server tags >= 0x8B renumbered, see protocol.md) need
   `--legacy` on every `swcap` command and `test_*` tool. Temporary; drop with the old captures.
 - `build.bat` — builds DLL, inject.exe, swctl.exe, SWMultiSync.exe.
@@ -75,5 +76,7 @@ DLL from any process: the listener comes up before the Steam wait.
   keep promise ETAs short). Re-run `test_relay` on the combat captures before calling it done.
 - Protocol findings go in `protocol/*.md` + `Records.cs`, not here. Always analyse captures
   per recipient (`--peer <SteamID>`).
+- Listen-server hosting (`swctl inject --client`, DLL in `stormworks64.exe`) is a developer debugging aid only: keep it
+  out of the GUI, the swctl usage text and the end-user README (VAC risk). See hooking.md.
 - Debug IPC commands (`debug.hold`, `debug.nudge`) alter what a real client receives — experiments
   only, never on by default, never in the GUI; every use is logged.

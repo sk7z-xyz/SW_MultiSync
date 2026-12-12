@@ -88,6 +88,9 @@ struct Cfg {
     // non-root body poses (prototype, docs: Stormworks_WebMap docs/progress/turret-sync.md): addon.poses "bp"
     int    bodySync     = 1;      // 1 = rewrite type-2 bodies (turret, gun) of relayed 0x81 from the addon's body poses
                                   //     (master switch for everyone; each player still opts in with ?bs on)
+    // msgType 18 relay (relay18.h, docs/progress/type18-relay.md section 段階4). Independent of `relay` (0x81).
+    int    relay18      = 0;      // 1 = add 5-tick samples of far vehicles to each peer's type-8 frame (experimental)
+    int    relay18LagAuto = 1;    // 1 = relay18 adds at the vehicle's finest native cadence when finer than lag (follows the game: 5 today, 2 if it sends every 2 ticks)
 };
 inline Cfg g_cfg;
 
@@ -132,6 +135,8 @@ inline const CfgField kCfgFields[] = {
     {"addonAir",        true,  &Cfg::addonAir,        nullptr, false, "1 = use the addon poses for AirCraft vehicles"},
     {"addonOther",      true,  &Cfg::addonOther,      nullptr, false, "1 = use the addon poses for vehicles of any other or no Type"},
     {"bodySync",        true,  &Cfg::bodySync,        nullptr, false, "1 = rewrite turret/gun bodies (type 2) of relayed 0x81 from the addon body poses (master switch; players opt in with ?bs on)"},
+    {"relay18",         true,  &Cfg::relay18,         nullptr, false, "1 = msgType 18 relay: add 5-tick samples of far vehicles to each peer's type-8 frame (experimental)"},
+    {"relay18LagAuto",  true,  &Cfg::relay18LagAuto,  nullptr, false, "1 = relay18 follows the finest native cadence of each vehicle when finer than lag (lag = upper bound)"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 

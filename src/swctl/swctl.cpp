@@ -178,18 +178,22 @@ static void print_config(const std::string& r, const char* onlyKey) {
 
 static int cmd_inject(int argc, char** argv) {
     bool wait = false; std::string dll; DWORD pid = 0;
+    // --client (undocumented, developer debugging only): the game itself hosting a listen server. Injecting into
+    // the game client carries a VAC risk, so it is kept out of the usage text, the GUI and the end-user README.
+    const char* exe = "server64.exe";
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--wait") || !strcmp(argv[i], "-w")) wait = true;
         else if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (DWORD)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--client")) exe = "stormworks64.exe";
         else dll = u8path::from_acp(argv[i]);
     }
     if (dll.empty()) dll = injector::default_dll_path();
     if (!injector::is_admin()) fprintf(stderr, "warning: not running as administrator; OpenProcess will likely fail\n");
-    if (!pid) {   // no --pid: the first server64.exe found (several may be running)
-        pid = injector::find_pid("server64.exe");
-        if (!pid && wait) { printf("waiting for server64.exe..."); fflush(stdout);
-            while (!(pid = injector::find_pid("server64.exe"))) Sleep(1000); printf(" pid %lu\n", pid); }
-        if (!pid) { fprintf(stderr, "server64.exe is not running\n"); return 1; }
+    if (!pid) {   // no --pid: the first matching process found (several may be running)
+        pid = injector::find_pid(exe);
+        if (!pid && wait) { printf("waiting for %s...", exe); fflush(stdout);
+            while (!(pid = injector::find_pid(exe))) Sleep(1000); printf(" pid %lu\n", pid); }
+        if (!pid) { fprintf(stderr, "%s is not running\n", exe); return 1; }
     }
     std::string err;
     injector::Result res = injector::inject(pid, dll, err);
