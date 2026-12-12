@@ -47,6 +47,18 @@ SAME call: `FindOrCreate` returns the game's existing singleton, so we get the i
 This must run after the game's `SteamInternal_GameServer_Init`; we gate on
 `SteamGameServer_GetHSteamUser()` returning nonzero (polled on a worker thread).
 
+**Developer debugging only** (not in the GUI, the usage text or the end-user README; injecting into the game client
+carries a VAC risk): `swctl inject --client` (or `--pid`) targets the game itself hosting a listen server.
+The game client `stormworks64.exe` (listen server) has no GameServer API (no
+`SteamGameServer_*` imports) but uses the same `SteamNetworkingMessages002` through
+`SteamAPI_Init` / `SteamInternal_FindOrCreateUserInterface`. When the DLL finds itself in that exe
+it gates on `SteamAPI_GetHSteamUser()` and uses the user-side FindOrCreate instead; everything
+else is identical. Verified 2026-12 on a hosting client with one remote peer: server→client type 8
+goes through `SendMessageToUser` once per remote peer at the tick rate, walk 100% both ways, and the
+host's own player never appears on the wire (it cannot be relayed to — only remote peers can).
+When the client is joined to someone else's server its sends are client streams (msgType 3), so
+the relay never edits them.
+
 Then `vtable[0]` is swapped in place (`VirtualProtect` the vtable page, write our thunk). One
 instance, so a vtable swap is enough — no inline/trampoline library. The original pointer is saved
 and called through.

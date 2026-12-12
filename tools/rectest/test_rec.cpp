@@ -16,6 +16,7 @@ int main(int argc, char** argv) {
     if (hdr[0] != 'S' || hdr[5] != 0x02) { printf("not SWCAP v2\n"); return 1; }
 
     uint64_t type8 = 0, full = 0, partial = 0, append_ok = 0, append_bad = 0;
+    uint64_t t18 = 0, t18full = 0, t18entries = 0;
     std::vector<uint8_t> buf, scratch;
     for (;;) {
         uint8_t dir;
@@ -25,6 +26,12 @@ int main(int argc, char** argv) {
         fread(&ch, 4, 1, f); fread(&flags, 4, 1, f); fread(&orig, 4, 1, f); fread(&stored, 4, 1, f);
         buf.resize(stored);
         if (stored) fread(buf.data(), 1, stored, f);
+        if (dir == 0 && ch == 2 && stored == orig && stored >= 28 &&     // msgType 18 transform_stream (SEND, ch2)
+            *reinterpret_cast<const uint32_t*>(buf.data()) == 0 && rec::U32(buf.data() + 8, (int)stored - 8, 4) == 18) {
+            rec::Walk18 w18 = rec::walk18(buf.data() + 8, (int)stored - 8);
+            t18++; if (w18.full) t18full++; t18entries += w18.entries;
+            continue;
+        }
         if (dir != 0 || ch != 0) continue;             // SEND, ch0
         if (stored != orig || stored < 28) continue;    // fully-stored single frame only
         const uint8_t* b = buf.data();
@@ -51,5 +58,6 @@ int main(int argc, char** argv) {
     printf("  full   : %llu (%.2f%%)\n", (unsigned long long)full, type8 ? 100.0 * full / type8 : 0);
     printf("  partial: %llu\n", (unsigned long long)partial);
     printf("  append-sim ok=%llu bad=%llu\n", (unsigned long long)append_ok, (unsigned long long)append_bad);
+    printf("type18 ch2 SEND: %llu  full %llu (%.2f%%)  entries %llu\n", (unsigned long long)t18, (unsigned long long)t18full, t18 ? 100.0 * t18full / t18 : 0, (unsigned long long)t18entries);
     return 0;
 }

@@ -14,6 +14,10 @@ struct Peer {
     bool     connected   = true;      // cleared on ch15 close (0x02), set again on any later traffic
     // native = what the game itself handed to Steam for this recipient (before our edits)
     uint64_t sendCount = 0, sendBytes = 0;
+    // of those, calls Steam refused (SendMessageToUser result != k_EResultOK 1). The game may hand the
+    // same frame again right away, so sendBytes overstates what really went out by sendFailBytes.
+    uint64_t sendFail = 0, sendFailBytes = 0;
+    int32_t  lastFailRc = 0;           // EResult of the latest refused call (0 = none yet)
     uint64_t recvCount = 0, recvBytes = 0;
     // our contribution: extra bytes on top of native, records appended/rewritten
     uint64_t injSends = 0, injBytes = 0, injRecords = 0;
@@ -40,6 +44,8 @@ struct Peer {
 constexpr uint64_t kRouteMs = 5000;
 
 inline std::map<uint64_t, Peer> g_peers;
+struct RcCount { uint64_t calls = 0, bytes = 0; };
+inline std::map<int32_t, RcCount> g_sendRc;   // SendMessageToUser result (EResult) → calls / bytes, all peers
 // Liveness is inferred from traffic: the server sends every connected peer something every tick, so
 // silence means gone (a client-side disconnect message is not reliably observed). Consulted by
 // peers.get: silent > kSilentMs reports connected=false; silent > kExpireMs is evicted so a long

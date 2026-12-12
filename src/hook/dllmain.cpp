@@ -24,6 +24,8 @@
 #include "stats.h"
 #include "freeze.h"
 #include "tiles.h"
+#include "t18dbg.h"
+#include "relay18.h"
 #include "ipc.h"
 
 // Base directory = the folder swhook.dll lives in (resolved at load from the DLL's own path), so the
@@ -68,6 +70,12 @@ constexpr uint64_t kCapCap = 4ull * 1024 * 1024 * 1024;   // 4 GB safety cap
 // the client. It only ever fires on a message the self-test fully decoded.
 static volatile bool g_mutate = false;                 // debug gate for the visible edit demo
 static volatile bool g_relay  = false;                 // gate for stage-C relay injection
+// Host process, decided once at startup: the dedicated server (server64.exe) or the game client
+// (stormworks64.exe) hosting a listen server. The client has no GameServer API, so only the way the
+// interface is found differs; relay and the rest behave the same. When the client is itself joined to
+// another server its sends are client streams (msgType 3), never type 8, so nothing is edited.
+static bool        g_client   = false;
+static const char* g_hostKind = "server64";            // "server64" or "client" (status/log)
 constexpr double kDemoOffset = 50.0;                    // units added to 0x81 body0 X in the demo
 static uint64_t g_stFull = 0, g_stPartial = 0, g_stType8 = 0, g_stAppendOk = 0, g_stAppendBad = 0;
 static uint8_t g_scratch[70000];                        // append-sim buffer; used only under g_cs
@@ -292,6 +300,20 @@ struct Nudge {
 };
 static std::map<uint64_t, Nudge> g_nudge;                     // under g_cs; consumed by the next type=8 send
 static void put_u32(std::vector<uint8_t>& v, uint32_t x) { v.insert(v.end(), reinterpret_cast<uint8_t*>(&x), reinterpret_cast<uint8_t*>(&x) + 4); }
+
+static std::map<uint64_t, T18Dbg> g_t18dbg;                   // under g_cs
+static std::map<uint64_t, T18Dense> g_t18dense;               // under g_cs; dense samples of the armed vehicle, per peer
+static std::map<uint64_t, std::vector<std::string>> g_say;     // under g_cs; IPC `say`: chat lines waiting for an empty heartbeat
+static relay18::State g_r18;                                  // under g_cs; msgType 18 relay (config relay18)
+// relay18 parameters from the live config (under g_cs). Switched with `relay` (the 0x81 relay does nothing on game
+// v1.15.28+, so one switch serves both). Off still observes the streams (cheap, no bytes change).
+static relay18::Params r18_params() {
+    relay18::Params p;
+    p.enabled = g_relay;
+    p.lag = relay::g_cfg.lag; p.lagAuto = relay::g_cfg.relay18LagAuto != 0; p.relayMinGap = relay::g_cfg.relayMinGap; p.srcRatio = relay::g_cfg.srcRatio;
+    p.maxPerSend = relay::g_cfg.maxPerSend; p.budgetWindow = relay::g_cfg.budgetWindow; p.capKbpsPerPeer = relay::g_cfg.capKbpsPerPeer;
+    return p;
+}
 constexpr uint64_t kReloadGapMs = 500;                        // 0x46 → 0x45 spacing for the reload probe (a few ticks apart)
 static int32_t tile_of(double c) { return (int32_t)floor((c + 500.0) / 1000.0); }   // 1 km grid, see protocol/reference.md
 // Trailing u8 (= purchased) of the last 0x45 the server itself sent for each tile. The tile stream is
@@ -429,6 +451,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     bool head = cub >= 28 && *reinterpret_cast<const uint32_t*>(b) == 0;   // frag==0 (single-frame head)
     const uint8_t* body = b + 8; int blen = (int)cub - 8;
     bool type8 = head && blen >= 20 && *reinterpret_cast<const uint32_t*>(body + 4) == 8;
+    bool t18 = head && ch == 2 && blen >= 24 && *reinterpret_cast<const uint32_t*>(body + 4) == 18;
 
     uint32_t tick = type8 ? *reinterpret_cast<const uint32_t*>(body + 8) : 0;
     EnterCriticalSection(&g_cs);
@@ -438,7 +461,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     ps.sendCount++; ps.sendBytes += cub;
     // ch15 1-byte control: 0x01 session open, 0x02 close. Close marks the peer disconnected; any later
     // traffic re-marks it (stats::touch), so a rejoin shows up naturally.
-    if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); }
+    if (ch == 15 && cub == 1 && b[0] == 0x02) { ps.connected = false; tiles::reset(sid, GetTickCount64()); relay18::reset_peer(g_r18, sid); }
     // ch1 type=12 = a vehicle definition pushed to this peer (answer to its 0x1B request); the
     // freeze detector waits for the matching 0x29 "loaded" ack from the client.
     if (ch == 1 && head && blen >= 12 && *reinterpret_cast<const uint32_t*>(body + 4) == 12)
@@ -496,11 +519,115 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
         auto nit = g_nudge.find(sid);
         if (nit != g_nudge.end() && GetTickCount64() >= nit->second.notBeforeMs) { nudge = std::move(nit->second); g_nudge.erase(nit); }
     }
+    // IPC `say`: one chat line rides on the type-8 frame as a SECOND msgType 8 message (messageCount + 1) holding only
+    // the 0x01 record, so the game's own message is not walked (the type-8 walker cannot read today's version).
+    std::string sayLine;
+    if (type8 && rec::U32(b, (int)cub, 4) == cub - 8 && rec::U32(body, blen, 0) >= 1 && rec::U32(body, blen, 0) <= 15) {
+        auto sit = g_say.find(sid);
+        if (sit != g_say.end() && !sit->second.empty()) { sayLine = sit->second.front(); sit->second.erase(sit->second.begin()); }
+    }
+    // debug.t18 dense8: a predicted entry for the armed vehicle rides on this type-8 frame as a 2nd message.
+    std::vector<uint8_t> t18msg; bool t18msgHit = false;
+    if (type8) {
+        auto it = g_t18dbg.find(sid);
+        if (it != g_t18dbg.end() && it->second.kind == "dense8") {
+            T18Dbg& a = it->second;
+            if (GetTickCount64() > a.untilMs || a.remaining <= 0) {
+                logf("== debug.t18 dense done: peer=%llu veh=%u appended=%d rewritten=%d skipped=%d ==\n",
+                     (unsigned long long)sid, a.vid, a.appended, a.rewritten, a.skipped); logflush();
+                g_t18dbg.erase(it); g_t18dense.erase(sid);
+            } else {
+                T18Dense& ds = g_t18dense[sid]; std::vector<uint8_t> ent;
+                if (t18_dense_due(ds, tick, (uint16_t)(a.pace > 0 ? a.pace : a.value))) {
+                    if (t18_dense_build(ds, tick, (uint16_t)a.value, ent)) {
+                        if (a.snap > 0 && ent.size() > 7) {
+                            ent[7] = 1; a.snap--;
+                            logf("== debug.t18 dense8 snap: peer=%llu veh=%u tick=%u X=%u (flag=1) ==\n",
+                                 (unsigned long long)sid, a.vid, tick, (unsigned)a.value); logflush();
+                        }
+                        t18_build_msg(tick, ent, t18msg); t18msgHit = true;
+                        a.remaining--; ds.lastOut = tick; ds.hasOut = true;
+                    } else a.skipped++;
+                }
+            }
+        }
+    }
+    // relay18: every ch2 msgType 18 frame that walks fully is observed (history, natX); the X of active pairs'
+    // entries is rewritten on a COPY (r18ch2). Skipped for the rewrite while a debug.t18 dense run is armed for the peer.
+    uint8_t* r18ch2 = nullptr; uint32_t r18ch2cub = 0;
+    if (t18) {
+        static rec::Entry18 r18es[relay18::kMaxFrameEnt];             // under g_cs
+        rec::Walk18 rw = rec::walk18(body, blen, r18es, relay18::kMaxFrameEnt);
+        if (rw.full && rw.entries <= relay18::kMaxFrameEnt) {
+            bool dense = false;
+            for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
+            r18ch2 = relay18::on_ch2(g_r18, r18_params(), sid, b, cub, r18es, rw.entries, r18ch2cub, !dense);
+        }
+    }
+    // relay18 type-8: decided here, applied after the buffer is picked (below). Not while a dense debug run is armed.
+    bool r18type8 = false;
+    if (type8) {
+        bool dense = false;
+        for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
+        r18type8 = !dense && (g_relay || relay18::peer_active(g_r18, sid));   // off: still stop the active pairs
+    }
+    // debug.t18: pick the armed edit if this frame carries the vehicle's entry (copy under the lock).
+    T18Dbg t18d; rec::Entry18 t18e{}; bool t18hit = false;
+    std::vector<uint8_t> t18add; bool t18addHit = false;            // dense: predicted entry to append
+    if (t18) {   // dense `src`: frames to the source peer teach the armed vehicle to the target peers' samples
+        rec::Entry18 se[64]; rec::Walk18 sw{ false, 0, 0 }; bool walked = false;
+        for (auto& [rsid, ra] : g_t18dbg) {
+            if (ra.src != sid || rsid == sid || (ra.kind != "dense" && ra.kind != "dense8")) continue;
+            if (!walked) { sw = rec::walk18(body, blen, se, 64); walked = true; }
+            if (!sw.full) break;
+            for (int i = 0; i < sw.entries && i < 64; i++)
+                if (se[i].vehicleId == ra.vid) { t18_dense_observe(g_t18dense[rsid], body, se[i], rec::U32(body, blen, 8), false); break; }
+        }
+    }
+    if (t18) {
+        auto it = g_t18dbg.find(sid);
+        if (it != g_t18dbg.end()) {
+            T18Dbg& a = it->second;
+            if (GetTickCount64() > a.untilMs || a.remaining <= 0) {
+                if (a.kind == "dense" || a.kind == "dense8")
+                    logf("== debug.t18 dense done: peer=%llu veh=%u appended=%d rewritten=%d skipped=%d ==\n",
+                         (unsigned long long)sid, a.vid, a.appended, a.rewritten, a.skipped), logflush();
+                g_t18dbg.erase(it); g_t18dense.erase(sid);
+            } else {
+                rec::Entry18 es[64]; rec::Walk18 w18 = rec::walk18(body, blen, es, 64);
+                int at = -1;
+                if (w18.full) for (int i = 0; i < w18.entries && i < 64; i++) if (es[i].vehicleId == a.vid) { at = i; break; }
+                bool dense = a.kind == "dense" || a.kind == "dense8";
+                if (!dense) {
+                    if (at >= 0) {
+                        t18d = a; t18e = es[at]; t18hit = true;
+                        if (--a.remaining <= 0) g_t18dbg.erase(it);
+                    }
+                } else if (w18.full && w18.entries < 64) {
+                    uint32_t ftick = rec::U32(body, blen, 8);
+                    T18Dense& ds = g_t18dense[sid];
+                    if (at >= 0) {                                       // native entry: learn it (unless src), set its X
+                        if (a.src) { ds.lastOut = ftick; ds.hasOut = true; }
+                        else t18_dense_observe(ds, body, es[at], ftick);
+                        t18d = a; t18d.kind = "gap"; t18e = es[at]; t18hit = true;
+                        a.rewritten++; a.remaining--;
+                    } else if (a.kind == "dense8") {
+                        // dense8 adds its entries on the type-8 frame, not here
+                    } else if (!t18_dense_due(ds, ftick, (uint16_t)(a.pace > 0 ? a.pace : a.value))) {
+                        // paced: the last entry is younger than X
+                    } else if (t18_dense_build(ds, ftick, (uint16_t)a.value, t18add)) {
+                        t18addHit = true; a.remaining--; ds.lastOut = ftick; ds.hasOut = true;   // counted as appended once it walked (below)
+                    } else a.skipped++;
+                }
+            }
+        }
+    }
     LeaveCriticalSection(&g_cs);
 
     // Pick the buffer to deliver: the relay's enlarged COPY, the stage-B demo COPY, or the original.
     // Never the caller's buffer when edited; only ever edited when the message fully decoded.
     const uint8_t* outp = b; uint32_t outcub = cub; uint8_t* owned = nullptr;
+    if (r18ch2) { owned = r18ch2; outp = r18ch2; outcub = r18ch2cub; }   // relay18: rewritten copy of a ch2 frame (never with inj)
     if (inj) {
         if (newcub > 0) { owned = inj; outp = inj; outcub = (uint32_t)newcub; }
         else free(inj);
@@ -526,8 +653,110 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
             LeaveCriticalSection(&g_cs);
         }
     }
+    if (!sayLine.empty()) {                                        // IPC say: extra msgType 8 message with the 0x01 record
+        std::vector<uint8_t> v; put_u32(v, 8); put_u32(v, tick); put_u32(v, 0x10); put_u32(v, 1);   // msgType 8 | tick | subType | 1 record
+        put_chat(v, sayLine, "[SW_MultiSync]");
+        uint32_t nc = 0; uint8_t* s6 = nullptr;
+        if (outcub >= 12 && rec::U32(outp, (int)outcub, 4) == outcub - 8) {
+            s6 = static_cast<uint8_t*>(malloc(outcub + v.size()));
+            if (s6) {
+                memcpy(s6, outp, outcub); memcpy(s6 + outcub, v.data(), v.size());
+                uint32_t bl = (uint32_t)(outcub - 8 + v.size()), mc = rec::U32(outp, (int)outcub, 8) + 1;
+                memcpy(s6 + 4, &bl, 4); memcpy(s6 + 8, &mc, 4); nc = (uint32_t)(outcub + v.size());
+            }
+        }
+        if (s6) { if (owned) free(owned); owned = s6; outp = s6; outcub = nc; }
+        EnterCriticalSection(&g_cs);
+        logf("== say %s: peer=%llu tick=%u \"%s\" ==\n", s6 ? "delivered" : "FAILED", (unsigned long long)sid, tick, sayLine.c_str()); logflush();
+        LeaveCriticalSection(&g_cs);
+    }
+    if (t18msgHit) {                                              // dense8: append the msgType 18 message
+        uint32_t nc = 0;
+        uint8_t* s4 = t18_append_msg(outp, outcub, t18msg, nc);
+        EnterCriticalSection(&g_cs);
+        auto it = g_t18dbg.find(sid);
+        if (s4) {
+            if (owned) free(owned);
+            owned = s4; outp = s4; outcub = nc;
+            if (it != g_t18dbg.end() && (it->second.appended++ % 50) == 0) {   // thinned: one line per 50
+                logf("== debug.t18 dense8 appended #%d: peer=%llu veh=%u tick=%u X=%g rewritten=%d skipped=%d (%u -> %u B) ==\n",
+                     it->second.appended, (unsigned long long)sid, it->second.vid, tick, it->second.value,
+                     it->second.rewritten, it->second.skipped, cub, nc);
+                logflush();
+            }
+        } else {
+            if (it != g_t18dbg.end()) it->second.skipped++;
+            logf("== debug.t18 dense8 REFUSED (frame not appendable): peer=%llu, original sent ==\n", (unsigned long long)sid); logflush();
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+    bool r18sent = false;
+    if (r18type8) {                                                // relay18: one msgType 18 message on this type-8 frame
+        uint32_t nc = 0;
+        EnterCriticalSection(&g_cs);
+        uint64_t r18ent0 = g_r18.cnt.entriesAdded;
+        uint8_t* s5 = relay18::apply_type8(g_r18, r18_params(), sid, tick, outp, outcub, nc);
+        if (s5) {
+            r18sent = true;
+            uint64_t add = nc > outcub ? nc - outcub : 0;          // same telemetry as the 0x81 relay (GUI / watch read these)
+            auto pit = stats::g_peers.find(sid);
+            if (pit != stats::g_peers.end()) { pit->second.injSends++; pit->second.injBytes += add; pit->second.injRecords += g_r18.cnt.entriesAdded - r18ent0; }
+            relay::g_injSends++; relay::g_injBytes += add; relay::g_injRecords += g_r18.cnt.entriesAdded - r18ent0;
+            if (owned) free(owned);
+            owned = s5; outp = s5; outcub = nc;
+            if (g_r18.cnt.msgs % 500 == 1)
+                logf("== relay18: msgs=%llu entries=%llu bytes=%llu started=%llu stopped=%llu active=%d refused=%llu (peer %llu, tick %u) ==\n",
+                     (unsigned long long)g_r18.cnt.msgs, (unsigned long long)g_r18.cnt.entriesAdded, (unsigned long long)g_r18.cnt.bytesAdded,
+                     (unsigned long long)g_r18.cnt.pairsStarted, (unsigned long long)g_r18.cnt.pairsStopped, relay18::active_pairs(g_r18),
+                     (unsigned long long)g_r18.cnt.refusedAppends, (unsigned long long)sid, tick);
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+    if (t18hit) {
+        uint32_t nc = 0;
+        uint8_t* s2 = apply_t18(t18d, t18e, outp, outcub, nc);
+        EnterCriticalSection(&g_cs);
+        if (s2) {
+            if (owned) free(owned);
+            owned = s2; outp = s2; outcub = nc;
+            logf("== debug.t18 %s applied: peer=%llu veh=%u tick=%u X=%u flag=%u bodies=%d value=%g (%u -> %u B) ==\n", t18d.kind.c_str(),
+                 (unsigned long long)sid, t18d.vid, *reinterpret_cast<const uint32_t*>(body + 8), t18e.gap, t18e.flag, t18e.bodyCount, t18d.value, cub, nc);
+        } else logf("== debug.t18 %s REFUSED (edited copy no longer walks): peer=%llu veh=%u, original sent ==\n", t18d.kind.c_str(), (unsigned long long)sid, t18d.vid);
+        logflush();
+        LeaveCriticalSection(&g_cs);
+    }
+    if (t18addHit) {                                               // dense: append the predicted entry
+        uint32_t nc = 0;
+        uint8_t* s3 = t18_append_entry(outp, outcub, t18add.data(), (int)t18add.size(), nc);
+        EnterCriticalSection(&g_cs);
+        auto it = g_t18dbg.find(sid);
+        if (s3) {
+            if (owned) free(owned);
+            owned = s3; outp = s3; outcub = nc;
+            if (it != g_t18dbg.end() && (it->second.appended++ % 50) == 0) {   // thinned: one line per 50
+                double y = 0; rec::Entry18 e0{ 0, 0, 0, (uint16_t)rec::U16(t18add.data(), (int)t18add.size(), 8), (uint16_t)rec::U16(t18add.data(), (int)t18add.size(), 10), 0, (int)t18add.size() };
+                int o = rec::t18_body_off(e0, e0.heavy); double p[3]; memcpy(p, t18add.data() + o + 16, 24); y = p[1];
+                logf("== debug.t18 dense appended #%d: peer=%llu veh=%u tick=%u X=%g pos=(%.2f %.2f %.2f) rewritten=%d skipped=%d (%u -> %u B) ==\n",
+                     it->second.appended, (unsigned long long)sid, it->second.vid, *reinterpret_cast<const uint32_t*>(body + 8), it->second.value,
+                     p[0], y, p[2], it->second.rewritten, it->second.skipped, cub, nc);
+                logflush();
+            }
+        } else {
+            if (it != g_t18dbg.end()) it->second.skipped++;
+            logf("== debug.t18 dense REFUSED (appended copy no longer walks): peer=%llu, original sent ==\n", (unsigned long long)sid); logflush();
+        }
+        LeaveCriticalSection(&g_cs);
+    }
     int32_t rc = deliver(self, id, sid, outp, outcub, flags, ch);
     if (owned) free(owned);
+    EnterCriticalSection(&g_cs);                                   // what Steam made of it (EResult, 1 = OK)
+    stats::RcCount& rcc = stats::g_sendRc[rc]; rcc.calls++; rcc.bytes += cub;
+    if (r18sent && rc != 1) relay18::rollback(g_r18, sid, tick);   // not sent: the start snap / stop must go out again
+    if (rc != 1) {
+        auto pit = stats::g_peers.find(sid);
+        if (pit != stats::g_peers.end()) { pit->second.sendFail++; pit->second.sendFailBytes += cub; pit->second.lastFailRc = rc; }
+    }
+    LeaveCriticalSection(&g_cs);
     return rc;
 }
 
@@ -555,6 +784,7 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                     int n = body[8] | (body[9] << 8);
                     if (n > 0 && n <= 64 && 10 + n <= blen) learn_name(sid, ps, clean_name(body + 10, n), "join");
                     tiles::reset(sid, now);                  // new client session: its tile set starts empty
+                    relay18::reset_peer(g_r18, sid);         // ... and it has seen no relay18 start snap (timeouts send no ch15 close)
                 }
                 if (rec::U32(body, blen, 0) == 1 && rec::U32(body, blen, 4) == 3) {
                     ps.type3++;
@@ -659,6 +889,11 @@ static void write_status(json::JsonW& w) {
     w.kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL);
     w.kv("pid", (unsigned)GetCurrentProcessId()).kv("uptimeMs", now - g_startMs).kv("nowMs", now);
     w.kvb("hooked", g_hooked).kv("hookError", g_hookError);
+    w.kv("host", g_hostKind);
+    w.key("sendResults").obj();                                    // EResult → {calls, bytes}
+    for (auto& r : stats::g_sendRc)
+        w.key(std::to_string(r.first).c_str()).obj().kv("calls", r.second.calls).kv("bytes", r.second.bytes).end();
+    w.end();
     w.kvb("relay", g_relay).kvb("capturing", g_capturing && g_cap != nullptr).kvb("mutate", g_mutate);
     w.kv("captureFile", g_capPath).kv("captureBytes", g_capBytes).kv("logFile", g_logPath).kv("walkFailFile", g_wfPath);
     w.kv("ipcPort", ipc::g_port).kv("ipcClients", (int)ipc::g_clients).kv("ipcRequests", (int)ipc::g_requests);
@@ -670,6 +905,16 @@ static void write_status(json::JsonW& w) {
     w.key("inject").obj()
         .kv("sends", relay::g_injSends).kv("appended", relay::g_injRecords)
         .kv("rewritten", relay::g_rewrites).kv("bytes", relay::g_injBytes).end();
+    w.key("relay18").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
+        .kv("pairsStarted", g_r18.cnt.pairsStarted).kv("pairsStopped", g_r18.cnt.pairsStopped)
+        .kv("snapsStart", g_r18.cnt.snapsStart).kv("snapsStop", g_r18.cnt.snapsStop)
+        .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
+        .kv("ch2Rewrites", g_r18.cnt.ch2Rewrites).kv("ch2Frames", g_r18.cnt.ch2Frames)
+        .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips)
+        .kv("paused", g_r18.cnt.paused).kv("stopNoTemplate", g_r18.cnt.stopNoTemplate).kv("stopUnsent", g_r18.cnt.stopUnsent).kv("rollbacks", g_r18.cnt.rollbacks).kv("idleResets", g_r18.cnt.idleResets).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
+        .kv("sameTickNative", g_r18.cnt.sameTickNative).kv("nativeEntries", g_r18.cnt.nativeEntries)
+        .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNatX", g_r18.cnt.stopWhy[2])
+        .kv("stopStale", g_r18.cnt.stopWhy[3]).kv("stopIsrc", g_r18.cnt.stopWhy[4]).end();
     w.kv("seq", g_seq).kv("marks", g_markCount).kv("freezeEvents", freeze::g_events);
     w.key("addon").obj()
         .kvb("offsetKnown", addon::g_kKnown).kv("offset", addon::g_k).kv("source", addon::source_name())
@@ -773,6 +1018,7 @@ static void write_peers(json::JsonW& w) {
         w.obj().kv("steamId", kv.first).kv("name", p.name).kvb("connected", connected)
          .kv("firstSeenMs", p.firstSeenMs).kv("lastSeenMs", p.lastSeenMs).kv("lastTick", p.lastTick)
          .kv("sendCount", p.sendCount).kv("sendBytes", p.sendBytes)
+         .kv("sendFail", p.sendFail).kv("sendFailBytes", p.sendFailBytes).kv("lastFailRc", p.lastFailRc)
          .kv("recvCount", p.recvCount).kv("recvBytes", p.recvBytes)
          .kv("injSends", p.injSends).kv("injBytes", p.injBytes).kv("injRecords", p.injRecords)
          .kv("type8", p.type8).kv("walkFull", p.walkFull).kv("walkPartial", p.walkPartial)
@@ -969,6 +1215,19 @@ static std::string ipc_handle(const std::string& line) {
             logf("== debug.hold: peer=%llu for %.0f ms (%s, sends are dropped) ==\n", (unsigned long long)sid, ms, fresh ? "new" : "extended"); logflush();
             w.kvb("ok", true).kv("peer", sid).kv("ms", ms).kvb("extended", !fresh);
         }
+    } else if (cmd == "say") {   // chat line to one peer (`peer`) or every connected peer (no `peer`), from "[SW_MultiSync]"
+        std::string text; uint64_t peer = 0;
+        json::get_str(line.c_str(), "text", text); json::get_u64(line.c_str(), "peer", peer);
+        if (text.empty() || text.size() > 200) w.kvb("ok", false).kv("error", "text must be 1..200 bytes");
+        else {
+            int n = 0;
+            EnterCriticalSection(&g_cs);
+            for (auto& [psid, pp] : stats::g_peers)
+                if ((peer == 0 && pp.connected) || psid == peer) { auto& q = g_say[psid]; if (q.size() < 8) { q.push_back(text); n++; } }
+            logf("== say queued (ipc): peers=%d \"%s\" ==\n", n, text.c_str()); logflush();
+            LeaveCriticalSection(&g_cs);
+            w.kvb("ok", n > 0).kv("queued", n);
+        }
     } else if (cmd == "debug.nudge") {
         // kind: "tp" (0x5E fast-travel to x,y,z — default: the player's last pose — + bare 0x09),
         //       "tile" (0x45 load handshake for the tile at x,z — default: the player's own tile),
@@ -1025,6 +1284,41 @@ static std::string ipc_handle(const std::string& line) {
                 logf("== debug.nudge queued: peer=%llu kind=%s pos=(%.1f,%.1f,%.1f) %d records ==\n", (unsigned long long)sid, kind.c_str(), x, y, z, nd.count); logflush();
                 w.kvb("ok", true).kv("peer", sid).kv("kind", kind).kv("records", nd.count).kv("bytes", (unsigned)nd.recs.size());
                 if (kind == "tp") w.key("pos").arr().num(x).num(y).num(z).end();
+            }
+        }
+    } else if (cmd == "debug.t18" || cmd == "debug.t18.clear") {
+        uint64_t sid = 0; double veh = 0, val = 0, cnt = 1, ms = 30000; std::string kind;
+        if (!json::get_u64(line.c_str(), "peer", sid) || !sid) { w.kvb("ok", false).kv("error", "missing peer"); }
+        else if (cmd == "debug.t18.clear") { g_t18dense.erase(sid); w.kvb("ok", true).kvb("armed", g_t18dbg.erase(sid) > 0); }
+        else {
+            json::get_str(line.c_str(), "kind", kind); json::get_num(line.c_str(), "vehicle", veh);
+            json::get_num(line.c_str(), "value", val); json::get_num(line.c_str(), "count", cnt); json::get_num(line.c_str(), "ms", ms);
+            double pace = 0; json::get_num(line.c_str(), "pace", pace);
+            uint64_t srcPeer = 0; json::get_u64(line.c_str(), "src", srcPeer);
+            double snap = 0; json::get_num(line.c_str(), "snap", snap);
+            std::string err;
+            if (kind != "dup" && kind != "pos" && kind != "gap" && kind != "flag" && kind != "dense" && kind != "dense8") err = "kind must be dup|pos|gap|flag|dense|dense8";
+            else if (veh < 1) err = "missing vehicle id";
+            else if (kind == "gap" && (val < 1 || val > 65535)) err = "gap value must be 1..65535";
+            else if ((kind == "dense" || kind == "dense8") && (pace < 0 || pace > 720)) err = "pace (ticks between added entries) must be 0..720";
+            else if ((kind == "dense" || kind == "dense8") && (val < 1 || val > 720)) err = "dense value (X of the added entries) must be 1..720";
+            else if (kind == "flag" && val != 0 && val != 1) err = "flag value must be 0 or 1";
+            else if (kind == "pos" && (val < -100 || val > 100)) err = "pos value (metres) must be within +-100";
+            if (!err.empty()) w.kvb("ok", false).kv("error", err);
+            else {
+                int cmax = (kind == "dense" || kind == "dense8") ? 3000 : 30;               // dense counts frames touched (~12/s at 5 ticks)
+                if (cnt < 1) cnt = 1; if (cnt > cmax) cnt = cmax; if (ms < 1000) ms = 1000; if (ms > 120000) ms = 120000;
+                T18Dbg d; d.vid = (uint32_t)veh; d.kind = kind; d.value = val; d.remaining = (int)cnt; d.untilMs = GetTickCount64() + (uint64_t)ms;
+                d.pace = (int)pace; d.src = srcPeer; d.snap = (kind == "dense8" && snap > 0) ? (snap > 3 ? 3 : (int)snap) : 0;
+                // Re-arming the same dense run (same vehicle, dense kind) keeps the learned samples, so a change of X
+                // (e.g. ramping X back up before stopping) does not interrupt the added entries.
+                auto prev = g_t18dbg.find(sid);
+                bool keep = prev != g_t18dbg.end() && prev->second.vid == d.vid && prev->second.kind == kind && prev->second.src == d.src && (kind == "dense" || kind == "dense8");
+                if (keep) { d.appended = prev->second.appended; d.rewritten = prev->second.rewritten; d.skipped = prev->second.skipped; }
+                g_t18dbg[sid] = d; if (!keep) g_t18dense.erase(sid);
+                logf("== debug.t18 armed: peer=%llu veh=%u kind=%s value=%g pace=%d src=%llu count=%d for %.0f ms%s (edits the msgType 18 stream to that peer) ==\n",
+                     (unsigned long long)sid, d.vid, kind.c_str(), val, d.pace, (unsigned long long)d.src, d.remaining, ms, keep ? " (samples kept)" : ""); logflush();
+                w.kvb("ok", true).kv("peer", sid).kv("vehicle", d.vid).kv("kind", kind).kv("value", val).kv("count", d.remaining).kv("ms", ms);
             }
         }
     } else if (cmd == "unload") {
@@ -1085,6 +1379,15 @@ static DWORD WINAPI Worker(LPVOID) {
     char p[kPathMax], suffix[MAX_PATH];
     u8path::mkdir(BasePath(p, kPathMax, "captures"));
 
+    // Host process: server64.exe (dedicated) or the game client stormworks64.exe (listen server).
+    // The client has no GameServer API, so the interface comes from the user-side FindOrCreate.
+    {
+        char exe[MAX_PATH] = {0};
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        const char* base = strrchr(exe, '\\'); base = base ? base + 1 : exe;
+        if (_stricmp(base, "stormworks64.exe") == 0) { g_client = true; g_hostKind = "client"; }
+    }
+
     // Config first: it decides the startup mode (auto-relay / capture on-off / ipc port / log).
     // The .log opens lazily inside logf() once cfg.log is known.
     EnterCriticalSection(&g_cs);
@@ -1096,7 +1399,8 @@ static DWORD WINAPI Worker(LPVOID) {
         g_cap = u8path::fopen(BasePath(g_capPath, kPathMax, suffix), "wb");
         if (g_cap) fwrite("SWCAP\x02", 1, 6, g_cap); else g_capPath[0] = 0;
     }
-    logf("== startup: relay=%s capture=%s ==\n", g_relay ? "ON" : "OFF", g_capturing ? "ON" : "OFF");
+    logf("== startup: host=%s relay=%s capture=%s ==\n", g_hostKind,
+         g_relay ? "ON" : "OFF", g_capturing ? "ON" : "OFF");
     LeaveCriticalSection(&g_cs);
 
     // Control plane up BEFORE the (possibly long) wait for Steam, so a GUI can already see status.
@@ -1111,9 +1415,10 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!api) { fail("steam_api64.dll never loaded"); return 0; }
 
     auto GetHUser = reinterpret_cast<HSteamUser(*)()>(
-        GetProcAddress(api, "SteamGameServer_GetHSteamUser"));
+        GetProcAddress(api, g_client ? "SteamAPI_GetHSteamUser" : "SteamGameServer_GetHSteamUser"));
     auto FindOrCreate = reinterpret_cast<void*(*)(HSteamUser, const char*)>(
-        GetProcAddress(api, "SteamInternal_FindOrCreateGameServerInterface"));
+        GetProcAddress(api, g_client ? "SteamInternal_FindOrCreateUserInterface"
+                                      : "SteamInternal_FindOrCreateGameServerInterface"));
     if (!GetHUser || !FindOrCreate) { fail("missing steam_api exports"); return 0; }
 
     void* iface = nullptr;

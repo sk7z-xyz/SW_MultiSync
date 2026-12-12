@@ -276,4 +276,44 @@ inline Walk walk_client(const uint8_t* body, int len) {
     return w;
 }
 
+// ---- msgType 18 transform_stream (game >= v1.15.28), mirror of tools/swcap/Type18.cs ----
+// Standalone frame on Send ch2. Body (after the 8-byte transport header):
+//   u32 1 | u32 18 | u32 tick | u32 blobLen | blob = u32 tick, entries..., u8 0
+// entry = u8 1 | u32 vehicleId | u16 gap(X) | u8 flag | u16 bodyCount | u16 heavyIdx | bodies
+// bodies: the heavy body FIRST (f32[4] rot + f64[3] pos, 40 B), then the others in index order with the heavy
+// index skipped (f32[4] rot + f32[3] pos, 28 B each) (as the v1.15.32 client reads it).
+struct Entry18 { uint32_t vehicleId; uint16_t gap; uint8_t flag; uint16_t bodyCount; uint16_t heavy; int off; int len; };
+struct Walk18 { bool full; int entries; int consumed; };
+constexpr int kT18Header = 16, kT18EntryHeader = 12;
+inline int t18_entry_len(int bodyCount) { return kT18EntryHeader + 40 + 28 * (bodyCount - 1); }
+// Offset of body `index` inside the entry: heavy first, then the others in index order (see above).
+inline int t18_body_off(const Entry18& e, int index) {
+    int o = e.off + kT18EntryHeader;
+    if (index == (int)e.heavy) return o;
+    return o + 40 + 28 * (index - (index > (int)e.heavy ? 1 : 0));
+}
+// Walks a complete msgType 18 body. `out`/`maxOut` optional: receives the entries (up to maxOut).
+inline Walk18 walk18(const uint8_t* b, int len, Entry18* out = nullptr, int maxOut = 0) {
+    Walk18 w{ false, 0, 0 };
+    if (len < kT18Header + 5) return w;
+    if (U32(b, len, 0) != 1 || U32(b, len, 4) != 18) return w;
+    uint32_t tick = U32(b, len, 8), blobLen = U32(b, len, 12);
+    if ((int64_t)kT18Header + (int64_t)blobLen != len) return w;
+    if (U32(b, len, kT18Header) != tick) return w;
+    int o = kT18Header + 4;
+    while (o < len) {
+        if (b[o] == 0) { w.consumed = o; w.full = (o + 1 == len); return w; }
+        if (b[o] != 1 || o + kT18EntryHeader > len) { w.consumed = o; return w; }
+        uint32_t bc = U16(b, len, o + 8), heavy = U16(b, len, o + 10);
+        if (bc < 1 || heavy >= bc) { w.consumed = o; return w; }
+        int L = t18_entry_len((int)bc);
+        if (L > len - o) { w.consumed = o; return w; }
+        if (out && w.entries < maxOut)
+            out[w.entries] = Entry18{ U32(b, len, o + 1), (uint16_t)U16(b, len, o + 5), b[o + 7], (uint16_t)bc, (uint16_t)heavy, o, L };
+        w.entries++; o += L;
+    }
+    w.consumed = o;   // no terminator
+    return w;
+}
+
 } // namespace rec
