@@ -305,10 +305,11 @@ static std::map<uint64_t, T18Dbg> g_t18dbg;                   // under g_cs
 static std::map<uint64_t, T18Dense> g_t18dense;               // under g_cs; dense samples of the armed vehicle, per peer
 static std::map<uint64_t, std::vector<std::string>> g_say;     // under g_cs; IPC `say`: chat lines waiting for an empty heartbeat
 static relay18::State g_r18;                                  // under g_cs; msgType 18 relay (config relay18)
-// relay18 parameters from the live config (under g_cs). relay18 = 0 still observes the streams (cheap, no bytes change).
+// relay18 parameters from the live config (under g_cs). Switched with `relay` (the 0x81 relay does nothing on game
+// v1.15.28+, so one switch serves both). Off still observes the streams (cheap, no bytes change).
 static relay18::Params r18_params() {
     relay18::Params p;
-    p.enabled = relay::g_cfg.relay18 != 0;
+    p.enabled = g_relay;
     p.lag = relay::g_cfg.lag; p.lagAuto = relay::g_cfg.relay18LagAuto != 0; p.relayMinGap = relay::g_cfg.relayMinGap; p.srcRatio = relay::g_cfg.srcRatio;
     p.maxPerSend = relay::g_cfg.maxPerSend; p.budgetWindow = relay::g_cfg.budgetWindow; p.capKbpsPerPeer = relay::g_cfg.capKbpsPerPeer;
     return p;
@@ -568,7 +569,7 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (type8) {
         bool dense = false;
         for (auto& [dsid, da] : g_t18dbg) if (dsid == sid && (da.kind == "dense" || da.kind == "dense8")) dense = true;
-        r18type8 = !dense && (relay::g_cfg.relay18 != 0 || relay18::peer_active(g_r18, sid));   // off: still stop the active pairs
+        r18type8 = !dense && (g_relay || relay18::peer_active(g_r18, sid));   // off: still stop the active pairs
     }
     // debug.t18: pick the armed edit if this frame carries the vehicle's entry (copy under the lock).
     T18Dbg t18d; rec::Entry18 t18e{}; bool t18hit = false;
@@ -898,7 +899,7 @@ static void write_status(json::JsonW& w) {
     w.key("inject").obj()
         .kv("sends", relay::g_injSends).kv("appended", relay::g_injRecords)
         .kv("rewritten", relay::g_rewrites).kv("bytes", relay::g_injBytes).end();
-    w.key("relay18").obj().kvb("on", relay::g_cfg.relay18 != 0).kv("activePairs", relay18::active_pairs(g_r18))
+    w.key("relay18").obj().kvb("on", g_relay).kv("activePairs", relay18::active_pairs(g_r18))
         .kv("pairsStarted", g_r18.cnt.pairsStarted).kv("pairsStopped", g_r18.cnt.pairsStopped)
         .kv("snapsStart", g_r18.cnt.snapsStart).kv("snapsStop", g_r18.cnt.snapsStop)
         .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
