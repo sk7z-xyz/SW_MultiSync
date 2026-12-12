@@ -33,7 +33,8 @@ the few types/offsets we touch). The analyzer `tools/swcap` is C# / net10.0
   swap, SendMessageToUser thunk, logging, `rec.h` (record walker, port of `Records.cs`), `relay.h`
   (relay + `Cfg` table), `stats.h` (per-peer counters), `freeze.h` (client-freeze detector: pose
   static vs its vehicle moving, 0x1B→0x29 definition acks), `tiles.h` (per-peer ledger of server tile
-  load/unload + client acks, reported by `?unstuck`), `ipc.h` (control-plane transport).
+  load/unload + client acks, reported by `?unstuck`), `ipc.h` (control-plane transport), `steamcfg.h` (Steam
+  send buffer / rate via ISteamNetworkingUtils; restored on unload).
 - `src/common/` — `version.h` (single version string) and `json.h` (dependency-free writer +
   flat reader), shared by the DLL and the C++ clients.
 - `src/inject/` — `injector.h` (shared LoadLibrary-via-CreateRemoteThread core) and the tiny

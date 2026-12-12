@@ -70,3 +70,26 @@ An earlier guess (flag=0 head + flag=1 continuation) was wrong and silently drop
 The analyzer now refuses to guess: `Message.Reassemble` emits only genuine single-frame messages as
 `Complete`; every other frame passes through as `Bulk=true` (raw bytes kept) so nothing is lost.
 Bulk decoding is asset download, not gameplay, and not on the path to editing game state.
+
+### Send path and Steam's send buffer (disassembly + captures, 2026-12-13)
+
+Static reading of `stormworks64.exe` (the per-connection flush; `server64.exe` has the same logic):
+
+- Any message larger than `0x7FC00` (523,264 B), on any channel, is split by the game into chunks of
+  523,264 B plus an 8-byte header `[u32 chunk index][u32 total length]` = 523,272 B per
+  `SendMessageToUser`. Seen: the map tiles on ch0 (~2.0 MB, 4 chunks) and a vehicle spawn's ch1 data
+  (1.41 MB, 3 chunks).
+- The flush walks channels 0..7 in order. Per message: result 1 = next; 41 (`Ignored`) on ch2 counts as
+  sent; **25 (`k_EResultLimitExceeded`) stops the whole flush for that peer**, and the same chunk is
+  handed back on the next update with no backoff; any other failure drops the connection. The
+  connection is also dropped when nothing arrives for 60 s or the queue passes 256 MB.
+- Steam's defaults (read in game): `SendBufferSize` 524,288 B, `SendRateMin` = `SendRateMax`
+  262,144 B/s. One chunk nearly fills the buffer, so the next is refused until the previous has
+  drained (~2 s each at 256 KB/s). Measured: a tile download took 4,747 refused calls; a vehicle spawn 5,023 refused calls, during which **ch2 (msgType 18 vehicle
+  transforms) to that player stalled 7.5 s**, because the flush never reached ch2.
+- With 4 MiB and 1 MiB/s (min and max) set through `ISteamNetworkingUtils::SetGlobalConfigValueInt32` (live; it
+  applies to existing connections at once), the same tile download and vehicle spawn went out with 0
+  refusals and no ch2 stall (same PC, listen server: a thin line, where ch2 now waits behind the queued chunks instead, is not measured). swhook sets these at injection (`steamSendBuffer`, `steamSendRate`,
+  `src/hook/steamcfg.h`) and puts Steam's values back on unload. swhook raises only `SendRateMax`:
+  with Min = Max the rate is pinned regardless of the player's line, so `SendRateMin` stays at Steam's
+  262,144 (the Max-only setting has not been measured separately yet).

@@ -90,6 +90,10 @@ struct Cfg {
                                   //     (master switch for everyone; each player still opts in with ?bs on)
     // msgType 18 relay (relay18.h, docs/progress/type18-relay.md section 段階4). Independent of `relay` (0x81).
     int    relay18LagAuto = 1;    // 1 = relay18 adds at the vehicle's finest native cadence when finer than lag (follows the game: 5 today, 2 if it sends every 2 ticks)
+    // Steam networking (steamcfg.h): global send buffer / send rate of this process, live. 0 = Steam's own value.
+    // 0 here (no change for an ini without these keys); the shipped swhook.ini sets 4194304 / 1048576
+    int    steamSendBuffer = 0;   // bytes: room for several of the game's 523,272 B chunks (tiles, mods, vehicle data)
+    int    steamSendRate   = 0;   // bytes/s, Steam's SendRateMax (SendRateMin stays Steam's 262144)
 };
 inline Cfg g_cfg;
 
@@ -135,6 +139,8 @@ inline const CfgField kCfgFields[] = {
     {"addonOther",      true,  &Cfg::addonOther,      nullptr, false, "1 = use the addon poses for vehicles of any other or no Type"},
     {"bodySync",        true,  &Cfg::bodySync,        nullptr, false, "1 = rewrite turret/gun bodies (type 2) of relayed 0x81 from the addon body poses (master switch; players opt in with ?bs on)"},
     {"relay18LagAuto",  true,  &Cfg::relay18LagAuto,  nullptr, false, "1 = relay18 follows the finest native cadence of each vehicle when finer than lag (lag = upper bound)"},
+    {"steamSendBuffer", true,  &Cfg::steamSendBuffer, nullptr, false, "Steam send buffer of every connection (bytes, 524288..67108864; 0 = Steam default 524288)"},
+    {"steamSendRate",   true,  &Cfg::steamSendRate,   nullptr, false, "Steam max send rate of every connection (bytes/s, 262144..67108864; 0 = Steam default 262144; the min rate stays Steam's)"},
 };
 constexpr int kCfgFieldCount = (int)(sizeof(kCfgFields) / sizeof(kCfgFields[0]));
 
@@ -175,6 +181,15 @@ inline bool set_cfg(const char* k, double v) {
     if (g_cfg.dumpWalkFail) g_cfg.dumpWalkFail = 1;
     if (g_cfg.dumpWalkFailMax < 0) g_cfg.dumpWalkFailMax = 0;
     if (g_cfg.addonPoses) g_cfg.addonPoses = 1;
+    // Steam networking: 0 = leave Steam's value; otherwise keep it in a sane range (Steam caps at 0x10000000)
+    if (g_cfg.steamSendBuffer < 0) g_cfg.steamSendBuffer = 0;
+    // below Steam's own 524288 not even one of the game's 523,272 B chunks fits: such a transfer never goes out
+    if (g_cfg.steamSendBuffer > 0 && g_cfg.steamSendBuffer < 524288) g_cfg.steamSendBuffer = 524288;
+    if (g_cfg.steamSendBuffer > 64 * 1024 * 1024) g_cfg.steamSendBuffer = 64 * 1024 * 1024;
+    if (g_cfg.steamSendRate < 0) g_cfg.steamSendRate = 0;
+    // not below Steam's own 262144: SendRateMin stays there, and a lower Max would pin the rate below it
+    if (g_cfg.steamSendRate > 0 && g_cfg.steamSendRate < 262144) g_cfg.steamSendRate = 262144;
+    if (g_cfg.steamSendRate > 64 * 1024 * 1024) g_cfg.steamSendRate = 64 * 1024 * 1024;
     return true;
 }
 

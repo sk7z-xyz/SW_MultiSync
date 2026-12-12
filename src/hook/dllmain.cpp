@@ -14,6 +14,7 @@
 #include <string>
 
 #include <vector>
+#include <mutex>
 #include "../common/version.h"
 #include "../common/json.h"
 #include "../common/u8path.h"
@@ -27,6 +28,7 @@
 #include "t18dbg.h"
 #include "relay18.h"
 #include "ipc.h"
+#include "steamcfg.h"
 
 // Base directory = the folder swhook.dll lives in (resolved at load from the DLL's own path), so the
 // build is portable: drop swhook.dll + inject.exe next to server64.exe and captures/, logs and
@@ -884,12 +886,23 @@ static void write_config(json::JsonW& w) {
     for (const relay::CfgField& f : relay::kCfgFields) w.kv(f.name, relay::get_cfg(f));
     w.end();
 }
+// Steam's values for the status reply: read without g_cs (Steam takes its own lock inside)
+static thread_local steamcfg::Values t_steamNow;
+static thread_local bool t_steamNowOk = false;
 static void write_status(json::JsonW& w) {
     uint64_t now = GetTickCount64();
     w.kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL);
     w.kv("pid", (unsigned)GetCurrentProcessId()).kv("uptimeMs", now - g_startMs).kv("nowMs", now);
     w.kvb("hooked", g_hooked).kv("hookError", g_hookError);
     w.kv("host", g_hostKind);
+    {   // Steam's live global send buffer / rate (steamcfg.h), read by ipc_handle before it took g_cs
+        const steamcfg::Values& v = t_steamNow;
+        w.key("steamNet").obj().kvb("ready", steamcfg::g_ready);
+        if (t_steamNowOk) w.kv("sendBufferSize", v.buffer).kv("sendRateMin", v.rateMin).kv("sendRateMax", v.rateMax);
+        if (steamcfg::g_defKnown) w.kv("defaultSendBufferSize", steamcfg::g_def.buffer).kv("defaultSendRate", steamcfg::g_def.rateMax);
+        if (steamcfg::g_err[0]) w.kv("error", steamcfg::g_err);
+        w.end();
+    }
     w.key("sendResults").obj();                                    // EResult → {calls, bytes}
     for (auto& r : stats::g_sendRc)
         w.key(std::to_string(r.first).c_str()).obj().kv("calls", r.second.calls).kv("bytes", r.second.bytes).end();
@@ -1091,6 +1104,10 @@ static DWORD WINAPI UnloadThread(LPVOID) {
         swap_slot(kVT_ReceiveMessagesOnChannel, (void*)g_origRecv);
         g_hooked = false;
     }
+    {   // put Steam's own send buffer / rate back: the values outlive the DLL otherwise
+        std::string what = steamcfg::restore();
+        if (!what.empty()) { EnterCriticalSection(&g_cs); logf("== steam net (unload): %s ==\n", what.c_str()); LeaveCriticalSection(&g_cs); }
+    }
     ULONGLONG t0 = GetTickCount64();
     while (g_inflight > 0 && GetTickCount64() - t0 < 5000) Sleep(5);
     Sleep(500);                                             // grace for a thread already past the slot read
@@ -1112,6 +1129,24 @@ static DWORD WINAPI UnloadThread(LPVOID) {
     FreeLibraryAndExitThread(g_hmod, 0);
 }
 
+// Push steamSendBuffer / steamSendRate to Steam (no-op until steamcfg::init ran, refused after unload's
+// restore). Called without g_cs: Steam takes its own lock inside, and our send hook may hold g_cs while
+// calling into Steam. Applies are serialized by g_steamApplyMu and each one reads the config only after
+// taking it, so concurrent config.set / reload / startup always end with Steam holding the latest values.
+static std::mutex g_steamApplyMu;
+static std::string steam_apply(const char* why) {
+    std::lock_guard<std::mutex> lk(g_steamApplyMu);
+    EnterCriticalSection(&g_cs);
+    int buffer = relay::g_cfg.steamSendBuffer, rate = relay::g_cfg.steamSendRate;
+    LeaveCriticalSection(&g_cs);
+    std::string what = steamcfg::apply(buffer, rate);
+    if (what.empty()) return what;
+    EnterCriticalSection(&g_cs);
+    logf("== steam net (%s): %s ==\n", why, what.c_str()); logflush();
+    LeaveCriticalSection(&g_cs);
+    return what;
+}
+
 static std::string ipc_handle(const std::string& line) {
     std::string cmd;
     json::JsonW w; w.obj();
@@ -1120,6 +1155,8 @@ static std::string ipc_handle(const std::string& line) {
     }
     std::string id; if (json::get_str(line.c_str(), "id", id)) w.kv("id", id);   // echoed for clients that pipeline
 
+    t_steamNowOk = cmd == "status" && steamcfg::current(t_steamNow);
+    bool steamApply = false;   // config changed: push steamSendBuffer / steamSendRate to Steam after g_cs is released
     EnterCriticalSection(&g_cs);
     if (cmd == "ping" || cmd == "version") {
         w.kvb("ok", true).kv("version", SWHOOK_VERSION).kv("protocol", SWHOOK_IPC_PROTOCOL)
@@ -1190,11 +1227,13 @@ static std::string ipc_handle(const std::string& line) {
             double eff = f ? relay::get_cfg(*f) : val;
             relay::kind_sweep(false);                     // addonPoses / a kind turned off: drop addon-fed poses now
             logf("== config.set %s=%g (ipc) ==\n", key.c_str(), eff); logflush();
+            steamApply = !strncmp(key.c_str(), "steamSend", 9);   // only the Steam keys answer with steamNet
             w.kvb("ok", true).kv("key", key).kv("value", eff).kvb("startupOnly", f ? f->startupOnly : false);
         }
     } else if (cmd == "config.reload") {
         int n = load_relay_config();
         relay::kind_sweep(false);
+        steamApply = true;   // reload re-applies silently below (no steamNet field in the reply)
         w.kvb("ok", n >= 0).kv("keys", n); write_config(w);
         if (n < 0) w.kv("error", "swhook.ini not found");
     } else if (cmd == "debug.hold" || cmd == "debug.release") {
@@ -1335,6 +1374,11 @@ static std::string ipc_handle(const std::string& line) {
         w.kvb("ok", false).kv("error", "unknown cmd: " + cmd);
     }
     LeaveCriticalSection(&g_cs);
+    if (steamApply) {
+        // tell the caller whether Steam took it ("" = already at that value); config itself is stored either way
+        std::string what = steam_apply("ipc");
+        if (cmd == "config.set") w.kv("steamNet", what.empty() ? "unchanged" : what);
+    }
     w.end();
     return w.out;
 }
@@ -1422,9 +1466,10 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!GetHUser || !FindOrCreate) { fail("missing steam_api exports"); return 0; }
 
     void* iface = nullptr;
+    HSteamUser hUser = 0;
     for (int i = 0; i < 1200 && !iface && !g_stopping; ++i) {
         HSteamUser h = GetHUser();
-        if (h) iface = FindOrCreate(h, "SteamNetworkingMessages002");
+        if (h) { hUser = h; iface = FindOrCreate(h, "SteamNetworkingMessages002"); }
         if (!iface) Sleep(100);
     }
     if (g_stopping) return 0;
@@ -1440,6 +1485,21 @@ static DWORD WINAPI Worker(LPVOID) {
     g_hooked = true;
     logf("hooks installed: send orig=%p recv orig=%p\n", (void*)g_origSend, (void*)g_origRecv);
     logflush();
+
+    // Steam send buffer / rate (steamcfg.h): read Steam's values, then apply the ini keys if set
+    // retry for a while: on a dedicated server the utils interface may come up after the messages one
+    bool scOk = false;
+    for (int i = 0; i < 60 && !g_stopping && !(scOk = steamcfg::init(api, FindOrCreate, hUser)); ++i) Sleep(500);
+    if (g_stopping) return 0;
+    if (scOk) {
+        EnterCriticalSection(&g_cs);
+        logf("steam net: default SendBufferSize=%d SendRateMin=%d SendRateMax=%d\n",
+             steamcfg::g_def.buffer, steamcfg::g_def.rateMin, steamcfg::g_def.rateMax);
+        LeaveCriticalSection(&g_cs);
+        steam_apply("startup");
+    } else {
+        EnterCriticalSection(&g_cs); logf("steam net: unavailable (%s)\n", steamcfg::g_err); logflush(); LeaveCriticalSection(&g_cs);
+    }
     return 0;
 }
 
