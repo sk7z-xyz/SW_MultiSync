@@ -51,7 +51,8 @@ struct Params {
 };
 
 struct Counters {
-    uint64_t rollbacks = 0;       // frames with added entries that Steam refused (state taken back)
+    uint64_t rollbacks = 0;
+    uint64_t idleResets = 0;      // a source vehicle went idle (X = 16447): its history restarted at the idle pose       // frames with added entries that Steam refused (state taken back)
     uint64_t pairsStarted = 0, pairsStopped = 0, entriesAdded = 0, snapsStart = 0, snapsStop = 0;
     uint64_t ch2Rewrites = 0;      // native entries whose X was set to lag
     uint64_t ch2Frames = 0;        // ch2 frames edited
@@ -135,7 +136,18 @@ inline void observe(State& st, uint64_t sid, uint32_t tick, const uint8_t* body,
         const rec::Entry18& e = es[i];
         // Idle vehicles arrive with X = 16447 (flag 1): not a sample of a moving vehicle. The server's own flag-1
         // entries with a real cadence (X <= 720) ARE samples (a 5-tick stream has a 27-tick hole after each of them).
-        if (!usable_sample(e)) continue;
+        if (!usable_sample(e)) {
+            // The vehicle went idle: its idle pose becomes the only sample, so nothing is extrapolated past it and a
+            // stop entry (template fallback) carries the idle pose instead of the last moving one.
+            auto sit = st.srcs.find(e.vehicleId);
+            if (sit != st.srcs.end() && sit->second.hist.n > 0 && (int32_t)(tick - sit->second.hist.s[1].tick) > 0) {
+                T18Dense& h = sit->second.hist;
+                t18_dense_observe(h, body, e, tick, false);
+                h.s[0] = h.s[1]; h.n = 1;
+                st.cnt.idleResets++;
+            }
+            continue;
+        }
         Src& s = st.srcs[e.vehicleId];
         if (s.hist.n == 0 || (int32_t)(tick - s.hist.s[1].tick) > 0) t18_dense_observe(s.hist, body, e, tick, false);
         s.seen[sid] = std::make_pair(e.gap, tick);

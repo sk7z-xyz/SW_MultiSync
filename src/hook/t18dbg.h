@@ -82,7 +82,10 @@ static bool t18_dense_build(const T18Dense& d, uint32_t tick, uint16_t gap, std:
     out = d.tmpl;
     memcpy(out.data() + 5, &gap, 2);
     rec::Entry18 e{ 0, gap, out[7], d.bodyCount, d.heavy, 0, (int)out.size() };
+    // Only the heavy body (world pose) is extrapolated. The others carry poses relative to it (seen: f32 offsets of a
+    // few metres) and keep the newest native values from the template (目的と設計.md §4 invariant 5).
     for (int i = 0; i < d.bodyCount; i++) {
+        if (i != (int)d.heavy) continue;
         const T18Pose &p0 = a.bodies[i], &p1 = b.bodies[i];
         double q0[4], q[4], nn = 0, dot = 0;
         for (int c = 0; c < 4; c++) { q0[c] = p0.rot[c]; dot += q0[c] * p1.rot[c]; }

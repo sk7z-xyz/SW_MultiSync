@@ -353,6 +353,46 @@ static void scenario_review_fixes() {
         printf("  (d) sources %zu -> %zu\n", before, st.srcs.size());
     }
 }
+// Codex review on PR #2 (2026-12-13): (a) only the heavy body is extrapolated, (b) a vehicle going idle restarts the
+// history at the idle pose (no extrapolation past it, the stop fallback carries the idle pose).
+static double ent_pos(const std::vector<uint8_t>& e, int i) {
+    rec::Entry18 ee{ 0, 0, 0, (uint16_t)rec::U16(e.data(), (int)e.size(), 8), (uint16_t)rec::U16(e.data(), (int)e.size(), 10), 0, (int)e.size() };
+    int o = rec::t18_body_off(ee, i);
+    if (i == ee.heavy) { double d; memcpy(&d, e.data() + o + 16, 8); return d; }
+    float f; memcpy(&f, e.data() + o + 16, 4); return f;
+}
+static void scenario_codex_fixes() {
+    printf("[S11] Codex fixes: heavy body only extrapolated, idle entry restarts the history\n");
+    {   // (a) body1 moves with body0 in the samples (relative pose changing): the built entry keeps body1 = newest
+        T18Dense d;
+        auto e0 = make_ch2(0, { make_entry(7, 5, 0, 3, 0.0, 10, 0) }), e1 = make_ch2(5, { make_entry(7, 5, 0, 3, 2.5, 10, 0) });
+        rec::Entry18 es[4];
+        rec::walk18(e0.data() + 8, (int)e0.size() - 8, es, 4); t18_dense_observe(d, e0.data() + 8, es[0], 0, false);
+        rec::walk18(e1.data() + 8, (int)e1.size() - 8, es, 4); t18_dense_observe(d, e1.data() + 8, es[0], 5, false);
+        std::vector<uint8_t> out; bool ok = t18_dense_build(d, 10, 5, out);
+        double b0 = ok ? ent_pos(out, 0) : -1, b1 = ok ? ent_pos(out, 1) : -1, b2 = ok ? ent_pos(out, 2) : -1;
+        check(ok && fabs(b0 - 5.0) < 1e-6, "(a) heavy body extrapolated (2.5 -> 5.0)");
+        check(ok && fabs(b1 - 2.6) < 1e-4 && fabs(b2 - 2.7) < 1e-4, "(a) other bodies keep the newest native pose (2.6, 2.7)");
+        printf("  (a) body0 %.3f body1 %.3f body2 %.3f\n", b0, b1, b2);
+    }
+    {   // (b) moving samples at 0 and 5, then the idle entry (X = 16447, flag 1) at 6 at x = 3
+        State st; Params p = base_params(); std::vector<Ev> ev;
+        ch2(st, p, kB, make_ch2(0, { make_entry(7, 85, 0, 2, 0, 10, 0) }));
+        for (uint32_t t = 0; t <= 5; t++) {
+            if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 2, posx(t), 10, 0) }));
+            type8(st, p, kB, t, ev);
+        }
+        ch2(st, p, kA, make_ch2(6, { make_entry(7, 16447, 1, 2, 3.0, 10, 0) }));
+        const T18Dense& h = st.srcs[7].hist;
+        std::vector<uint8_t> out;
+        check(h.n == 1 && fabs(h.s[1].bodies[0].pos[0] - 3.0) < 1e-9 && !t18_dense_build(h, 10, 5, out) && st.cnt.idleResets == 1,
+              "(b) idle entry: history restarts at the idle pose, nothing is extrapolated");
+        ev.clear(); p.enabled = false;
+        for (uint32_t t = 7; t <= 200; t++) type8(st, p, kB, t, ev);
+        bool stopOk = false; for (auto& x : ev) if (x.stop) stopOk = true;
+        check(stopOk && fabs(ent_pos(st.srcs[7].hist.tmpl, 0) - 3.0) < 1e-9, "(b) stop goes out with the idle pose as the template");
+    }
+}
 static int run_unit_tests() {
     scenario_start_stop_hold();
     scenario_band();
@@ -364,6 +404,7 @@ static int run_unit_tests() {
     scenario_lag_auto();
     scenario_flapping();
     scenario_review_fixes();
+    scenario_codex_fixes();
     printf("unit scenarios: %s\n", g_fail ? "FAILED" : "all ok");
     return g_fail;
 }

@@ -694,9 +694,14 @@ static int32_t Hooked_Send(void* self, const SteamNetworkingIdentity* id,
     if (r18type8) {                                                // relay18: one msgType 18 message on this type-8 frame
         uint32_t nc = 0;
         EnterCriticalSection(&g_cs);
+        uint64_t r18ent0 = g_r18.cnt.entriesAdded;
         uint8_t* s5 = relay18::apply_type8(g_r18, r18_params(), sid, tick, outp, outcub, nc);
         if (s5) {
             r18sent = true;
+            uint64_t add = nc > outcub ? nc - outcub : 0;          // same telemetry as the 0x81 relay (GUI / watch read these)
+            auto pit = stats::g_peers.find(sid);
+            if (pit != stats::g_peers.end()) { pit->second.injSends++; pit->second.injBytes += add; pit->second.injRecords += g_r18.cnt.entriesAdded - r18ent0; }
+            relay::g_injSends++; relay::g_injBytes += add; relay::g_injRecords += g_r18.cnt.entriesAdded - r18ent0;
             if (owned) free(owned);
             owned = s5; outp = s5; outcub = nc;
             if (g_r18.cnt.msgs % 500 == 1)
@@ -779,6 +784,7 @@ static int32_t Hooked_Recv(void* self, int32_t ch, SteamNetworkingMessage_t** pp
                     int n = body[8] | (body[9] << 8);
                     if (n > 0 && n <= 64 && 10 + n <= blen) learn_name(sid, ps, clean_name(body + 10, n), "join");
                     tiles::reset(sid, now);                  // new client session: its tile set starts empty
+                    relay18::reset_peer(g_r18, sid);         // ... and it has seen no relay18 start snap (timeouts send no ch15 close)
                 }
                 if (rec::U32(body, blen, 0) == 1 && rec::U32(body, blen, 4) == 3) {
                     ps.type3++;
@@ -905,7 +911,7 @@ static void write_status(json::JsonW& w) {
         .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
         .kv("ch2Rewrites", g_r18.cnt.ch2Rewrites).kv("ch2Frames", g_r18.cnt.ch2Frames)
         .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips)
-        .kv("paused", g_r18.cnt.paused).kv("stopNoTemplate", g_r18.cnt.stopNoTemplate).kv("stopUnsent", g_r18.cnt.stopUnsent).kv("rollbacks", g_r18.cnt.rollbacks)
+        .kv("paused", g_r18.cnt.paused).kv("stopNoTemplate", g_r18.cnt.stopNoTemplate).kv("stopUnsent", g_r18.cnt.stopUnsent).kv("rollbacks", g_r18.cnt.rollbacks).kv("idleResets", g_r18.cnt.idleResets)
         .kv("sameTickNative", g_r18.cnt.sameTickNative).kv("nativeEntries", g_r18.cnt.nativeEntries)
         .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNatX", g_r18.cnt.stopWhy[2])
         .kv("stopStale", g_r18.cnt.stopWhy[3]).kv("stopIsrc", g_r18.cnt.stopWhy[4]).end();
