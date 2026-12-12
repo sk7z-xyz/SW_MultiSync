@@ -161,8 +161,8 @@ static void scenario_natx_band() {
         State st; Params p = base_params(); Scn s; s.natX = 85; s.natPeriod = 85; s.to = 700;
         s.natXat = [](uint32_t t) -> uint16_t { return t < 340 ? 85 : 8; };
         std::vector<Ev> v = of(run(st, p, s), 7);
-        bool stop340 = false; for (auto& x : v) if (x.stop && x.tick == 340 && x.x == 8 && x.flag == 0) stop340 = true;
-        check(stop340, "natX drops to 8 at 340: stop at 340 with X=8 and no snap (8 <= 2 x lag)");
+        bool stop340 = false; for (auto& x : v) if (x.stop && x.tick == 341 && x.x == 8 && x.flag == 0) stop340 = true;   // 341: the native entry went at 340 (held one tick)
+        check(stop340, "natX drops to 8 at 340: stop at 341 (native at 340) with X=8 and no snap (8 <= 2 x lag)");
     }
 }
 
@@ -393,6 +393,20 @@ static void scenario_codex_fixes() {
         check(stopOk && fabs(ent_pos(st.srcs[7].hist.tmpl, 0) - 3.0) < 1e-9, "(b) stop goes out with the idle pose as the template");
     }
 }
+// Codex review round 2: a stop at the tick of a native entry already sent to the recipient is held one tick.
+static void scenario_same_tick() {
+    printf("[S12] transition entries are not sent at the tick of a native entry\n");
+    State st; Params p = base_params(); std::vector<Ev> ev;
+    for (uint32_t t = 0; t <= 90; t++) {
+        if (t % 5 == 0) ch2(st, p, kA, make_ch2(t, { make_entry(7, 5, 0, 2, posx(t), 10, 0) }));
+        if (t == 85) p.enabled = false;
+        if (t % 85 == 0) ch2(st, p, kB, make_ch2(t, { make_entry(7, 85, 0, 2, posx(t), 10, 0) }));   // native before type-8
+        type8(st, p, kB, t, ev);
+    }
+    uint32_t stopAt = 0; for (auto& x : ev) if (x.stop) stopAt = x.tick;
+    check(stopAt == 86 && st.cnt.deferredSameTick >= 1, "stop held from 85 (native at 85) to 86");
+    printf("  stop at %u, deferred %llu\n", stopAt, (unsigned long long)st.cnt.deferredSameTick);
+}
 static int run_unit_tests() {
     scenario_start_stop_hold();
     scenario_band();
@@ -405,6 +419,7 @@ static int run_unit_tests() {
     scenario_flapping();
     scenario_review_fixes();
     scenario_codex_fixes();
+    scenario_same_tick();
     printf("unit scenarios: %s\n", g_fail ? "FAILED" : "all ok");
     return g_fail;
 }

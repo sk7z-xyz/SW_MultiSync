@@ -52,7 +52,8 @@ struct Params {
 
 struct Counters {
     uint64_t rollbacks = 0;
-    uint64_t idleResets = 0;      // a source vehicle went idle (X = 16447): its history restarted at the idle pose       // frames with added entries that Steam refused (state taken back)
+    uint64_t idleResets = 0;
+    uint64_t deferredSameTick = 0; // start snap / stop held one tick: a native entry already went at this tick      // a source vehicle went idle (X = 16447): its history restarted at the idle pose       // frames with added entries that Steam refused (state taken back)
     uint64_t pairsStarted = 0, pairsStopped = 0, entriesAdded = 0, snapsStart = 0, snapsStop = 0;
     uint64_t ch2Rewrites = 0;      // native entries whose X was set to lag
     uint64_t ch2Frames = 0;        // ch2 frames edited
@@ -306,6 +307,9 @@ inline uint8_t* apply_type8(State& st, const Params& p, uint64_t sid, uint32_t t
     for (const Cand& c : cands) {
         if ((int)pend.size() >= maxN) break;
         Pair& pr = ps.pairs[c.vid];
+        // A start snap / stop at the tick of a native entry that already went to this recipient would be dropped by
+        // the client (a sample not newer than its newest). Keep it pending for the next tick.
+        if ((c.stop || pr.snapNext) && pr.hasNat && pr.natTick == tick) { st.cnt.deferredSameTick++; continue; }
         auto sit = st.srcs.find(c.vid);
         if (sit == st.srcs.end()) { if (!c.stop) st.cnt.paused++; continue; }
         const Src& s = sit->second;

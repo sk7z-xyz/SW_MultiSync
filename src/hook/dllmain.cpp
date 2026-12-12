@@ -911,7 +911,7 @@ static void write_status(json::JsonW& w) {
         .kv("entriesAdded", g_r18.cnt.entriesAdded).kv("bytesAdded", g_r18.cnt.bytesAdded).kv("msgs", g_r18.cnt.msgs)
         .kv("ch2Rewrites", g_r18.cnt.ch2Rewrites).kv("ch2Frames", g_r18.cnt.ch2Frames)
         .kv("refusedAppends", g_r18.cnt.refusedAppends).kv("budgetSkips", g_r18.cnt.budgetSkips)
-        .kv("paused", g_r18.cnt.paused).kv("stopNoTemplate", g_r18.cnt.stopNoTemplate).kv("stopUnsent", g_r18.cnt.stopUnsent).kv("rollbacks", g_r18.cnt.rollbacks).kv("idleResets", g_r18.cnt.idleResets)
+        .kv("paused", g_r18.cnt.paused).kv("stopNoTemplate", g_r18.cnt.stopNoTemplate).kv("stopUnsent", g_r18.cnt.stopUnsent).kv("rollbacks", g_r18.cnt.rollbacks).kv("idleResets", g_r18.cnt.idleResets).kv("deferredSameTick", g_r18.cnt.deferredSameTick)
         .kv("sameTickNative", g_r18.cnt.sameTickNative).kv("nativeEntries", g_r18.cnt.nativeEntries)
         .kv("stopOff", g_r18.cnt.stopWhy[1]).kv("stopNatX", g_r18.cnt.stopWhy[2])
         .kv("stopStale", g_r18.cnt.stopWhy[3]).kv("stopIsrc", g_r18.cnt.stopWhy[4]).end();
